@@ -111,19 +111,22 @@ type PublicKey struct {
 	Key string `json:"key_base64"`
 }
 
-// getPublicKey returns Sentinel's token signing key, fetching it when no key is cached
-// or the cached one is older than sentinelKeyTTL. The fetch runs in the background and
-// is shared by every request waiting for it: keyMu is never held during network I/O,
-// and each request stops waiting when its own context ends.
+// getPublicKey returns Sentinel's token signing key. A key older than sentinelKeyTTL is
+// still returned while a background fetch replaces it, so a Sentinel outage does not
+// reject tokens the cached key can verify. Requests wait only when no key is cached
+// yet: they share one fetch, keyMu is never held during network I/O, and each request
+// stops waiting when its own context ends.
 func (j *JWTChecker) getPublicKey(ctx context.Context) (*rsa.PublicKey, error) {
 	j.keyMu.Lock()
-	if j.publicKey != nil && time.Since(j.keyFetchedAt) < sentinelKeyTTL {
-		defer j.keyMu.Unlock()
-		return j.publicKey, nil
+	key := j.publicKey
+	if key == nil || time.Since(j.keyFetchedAt) >= sentinelKeyTTL {
+		j.startKeyFetch()
 	}
-	j.startKeyFetch()
 	fetch, err := j.keyFetch, j.keyErr
 	j.keyMu.Unlock()
+	if key != nil {
+		return key, nil
+	}
 	if fetch == nil {
 		// The last fetch failed less than sentinelKeyRetryInterval ago.
 		return nil, err
@@ -136,7 +139,7 @@ func (j *JWTChecker) getPublicKey(ctx context.Context) (*rsa.PublicKey, error) {
 	}
 	j.keyMu.Lock()
 	defer j.keyMu.Unlock()
-	if j.keyErr != nil {
+	if j.publicKey == nil {
 		return nil, j.keyErr
 	}
 	return j.publicKey, nil

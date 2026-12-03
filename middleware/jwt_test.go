@@ -120,7 +120,8 @@ func TestPriceConfigJWTAuthorization(t *testing.T) {
 	rotatedToken := sign(t, rotatedKey, newClaims())
 	require.Equal(t, http.StatusUnauthorized, request(http.MethodPost, rotatedToken))
 	ageKeyCache(checker, sentinelKeyTTL)
-	require.Equal(t, http.StatusAccepted, request(http.MethodPost, rotatedToken))
+	require.Equal(t, http.StatusAccepted, request(http.MethodPost, sentinelToken), "the stale key is used while it is refreshed")
+	require.Eventually(t, func() bool { return request(http.MethodPost, rotatedToken) == http.StatusAccepted }, time.Second, 10*time.Millisecond)
 	require.Equal(t, http.StatusUnauthorized, request(http.MethodPost, sentinelToken))
 	require.EqualValues(t, 2, keyRequests.Load())
 }
@@ -191,6 +192,35 @@ func TestSentinelKeyFetchFailureIsNotRetriedImmediately(t *testing.T) {
 	require.EqualValues(t, 2, keyRequests.Load())
 }
 
+func TestStaleSentinelKeyIsUsedWhenRefreshFails(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	var sentinelDown atomic.Bool
+	var keyRequests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		keyRequests.Add(1)
+		if sentinelDown.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		servePublicKey(t, w, &key.PublicKey)
+	}))
+	t.Cleanup(server.Close)
+	checker := NewJWTChecker(server.URL, "")
+	_, err = checker.getPublicKey(context.Background())
+	require.NoError(t, err)
+
+	sentinelDown.Store(true)
+	ageKeyCache(checker, sentinelKeyTTL)
+	for range 2 {
+		got, err := checker.getPublicKey(context.Background())
+		require.NoError(t, err)
+		require.True(t, got.Equal(&key.PublicKey))
+		waitForKeyFetch(t, checker)
+	}
+	require.EqualValues(t, 2, keyRequests.Load(), "the failed refresh is not retried immediately")
+}
+
 // servePublicKey writes key the way Sentinel's public key endpoint does.
 func servePublicKey(t *testing.T, w http.ResponseWriter, key *rsa.PublicKey) {
 	keyDER, err := x509.MarshalPKIXPublicKey(key)
@@ -211,4 +241,14 @@ func ageKeyCache(checker *JWTChecker, d time.Duration) {
 	defer checker.keyMu.Unlock()
 	checker.keyFetchedAt = checker.keyFetchedAt.Add(-d)
 	checker.keyAttemptAt = checker.keyAttemptAt.Add(-d)
+}
+
+// waitForKeyFetch waits until the checker has no key fetch running.
+func waitForKeyFetch(t *testing.T, checker *JWTChecker) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		checker.keyMu.Lock()
+		defer checker.keyMu.Unlock()
+		return checker.keyFetch == nil
+	}, time.Second, time.Millisecond)
 }
