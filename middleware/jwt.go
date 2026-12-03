@@ -117,6 +117,10 @@ func (j *JWTChecker) parse(jwtToken string, sentinelKey func() (*rsa.PublicKey, 
 		case *jwt.SigningMethodRSA:
 			return sentinelKey()
 		case *jwt.SigningMethodHMAC:
+			if j.Secret == "" {
+				// An empty HMAC key would verify tokens anyone can sign.
+				return nil, errors.New("legacy JWTs are disabled: UNIVERSE_JWT_SECRET is empty")
+			}
 			return []byte(j.Secret), nil
 		default:
 			return nil, errors.New("unsupported signing method")

@@ -226,6 +226,13 @@ func TestStaleSentinelKeyIsUsedWhenRefreshFails(t *testing.T) {
 	require.EqualValues(t, 2, keyRequests.Load(), "the failed refresh is not retried immediately")
 }
 
+func TestLegacyJWTsAreRejectedWithoutSecret(t *testing.T) {
+	forged, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{"exp": time.Now().Add(time.Minute).Unix()}).SignedString([]byte{})
+	require.NoError(t, err)
+	checker := NewJWTChecker("http://sentinel.invalid", "")
+	require.Error(t, checker.check(context.Background(), forged), "an empty secret must not verify tokens signed with an empty key")
+}
+
 // servePublicKey writes key the way Sentinel's public key endpoint does.
 func servePublicKey(t *testing.T, w http.ResponseWriter, key *rsa.PublicKey) {
 	keyDER, err := x509.MarshalPKIXPublicKey(key)
