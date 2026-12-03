@@ -54,8 +54,8 @@ func NewJWTChecker(sentinelURL, oldjwtSecret string) *JWTChecker {
 // JWTAuthorized accepts Sentinel JWTs and legacy Universe JWTs.
 func (j *JWTChecker) JWTAuthorized() func(*gin.Context) {
 	return func(c *gin.Context) {
-		jwtToken, ok := strings.CutPrefix(c.GetHeader("Authorization"), "Bearer ")
-		if !ok {
+		scheme, jwtToken, ok := strings.Cut(c.GetHeader("Authorization"), " ")
+		if !ok || !strings.EqualFold(scheme, "Bearer") {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "Malformed Token"})
 			return
 		}

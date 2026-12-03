@@ -56,18 +56,22 @@ func TestPriceConfigJWTAuthorization(t *testing.T) {
 	checker := NewJWTChecker(server.URL+"/", legacySecret)
 	router := gin.New()
 	price.NewAPIByService(nil, nil, testPriceConfig{}, checker).RegisterRoutes(router.Group("/api/v4"))
-	request := func(method, bearer string) int {
+	authorize := func(method, authorization string) int {
 		req := httptest.NewRequest(method, "/api/v4/prices/config", strings.NewReader(`{}`))
-		req.Header.Set("Authorization", "Bearer "+bearer)
+		req.Header.Set("Authorization", authorization)
 		resp := httptest.NewRecorder()
 		router.ServeHTTP(resp, req)
 		return resp.Code
 	}
+	request := func(method, bearer string) int { return authorize(method, "Bearer "+bearer) }
 
 	expiresAt := time.Now().Add(time.Minute).Unix()
 	legacyToken, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{"exp": expiresAt}).SignedString([]byte(legacySecret))
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, request(http.MethodGet, legacyToken))
+	require.Equal(t, http.StatusOK, authorize(http.MethodGet, "bearer "+legacyToken), "the auth scheme is case-insensitive")
+	require.Equal(t, http.StatusUnauthorized, authorize(http.MethodGet, "Basic "+legacyToken))
+	require.Equal(t, http.StatusUnauthorized, authorize(http.MethodGet, legacyToken))
 	require.Zero(t, keyRequests.Load(), "legacy JWTs are verified without fetching Sentinel's key")
 
 	newClaims := func() jwt.MapClaims {
