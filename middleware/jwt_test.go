@@ -2,12 +2,15 @@ package middleware
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -69,6 +72,9 @@ func TestPriceConfigJWTAuthorization(t *testing.T) {
 	legacyToken, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{"exp": expiresAt}).SignedString([]byte(legacySecret))
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, request(http.MethodGet, legacyToken))
+	legacyWithoutExp, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{}).SignedString([]byte(legacySecret))
+	require.NoError(t, err)
+	require.Equal(t, http.StatusUnauthorized, request(http.MethodGet, legacyWithoutExp), "legacy JWTs must expire")
 	require.Equal(t, http.StatusOK, authorize(http.MethodGet, "bearer "+legacyToken), "the auth scheme is case-insensitive")
 	require.Equal(t, http.StatusUnauthorized, authorize(http.MethodGet, "Basic "+legacyToken))
 	require.Equal(t, http.StatusUnauthorized, authorize(http.MethodGet, legacyToken))
@@ -115,6 +121,9 @@ func TestPriceConfigJWTAuthorization(t *testing.T) {
 		claims[tc.claim] = tc.value
 		require.Equal(t, http.StatusUnauthorized, request(http.MethodPost, sign(t, key, claims)), "invalid %s claim", tc.claim)
 	}
+	withoutExp := newClaims()
+	delete(withoutExp, "exp")
+	require.Equal(t, http.StatusUnauthorized, request(http.MethodPost, sign(t, key, withoutExp)), "Sentinel JWTs must expire")
 	for _, method := range []jwt.SigningMethod{jwt.SigningMethodRS384, jwt.SigningMethodRS512} {
 		signed, err := jwt.NewWithClaims(method, newClaims()).SignedString(key)
 		require.NoError(t, err)
@@ -199,6 +208,52 @@ func TestSentinelKeyFetchFailureIsNotRetriedImmediately(t *testing.T) {
 	_, err := checker.getPublicKey(context.Background(), false)
 	require.ErrorContains(t, err, "HTTP 500")
 	require.EqualValues(t, 2, keyRequests.Load())
+}
+
+func TestSentinelKeyFetchFailures(t *testing.T) {
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	signed, err := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{
+		"iss": token.IssuerName,
+		"aud": []string{"discovery"},
+		"exp": time.Now().Add(time.Minute).Unix(),
+		"sub": uuid.NewString(),
+		"jti": uuid.NewString(),
+	}).SignedString(rsaKey)
+	require.NoError(t, err)
+	ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	ecDER, err := x509.MarshalPKIXPublicKey(&ecKey.PublicKey)
+	require.NoError(t, err)
+	keyResponse := func(keyPEM []byte) string {
+		return `{"key_base64":"` + base64.StdEncoding.EncodeToString(keyPEM) + `"}`
+	}
+
+	for name, tc := range map[string]struct {
+		status  int
+		body    string
+		wantErr string
+	}{
+		"error status":   {http.StatusInternalServerError, "", "HTTP 500"},
+		"invalid JSON":   {http.StatusOK, "{", "decode Sentinel public key response"},
+		"invalid base64": {http.StatusOK, `{"key_base64":"%%%"}`, "illegal base64"},
+		"invalid PEM":    {http.StatusOK, keyResponse([]byte("not a key")), "parse Sentinel public key"},
+		"non-RSA key":    {http.StatusOK, keyResponse(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: ecDER})), "parse Sentinel public key"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			t.Cleanup(server.Close)
+			checker := NewJWTChecker(server.URL, "")
+
+			require.ErrorContains(t, checker.check(context.Background(), signed), tc.wantErr)
+			checker.keyMu.Lock()
+			defer checker.keyMu.Unlock()
+			require.Nil(t, checker.publicKey, "a failed fetch must not cache a key")
+		})
+	}
 }
 
 func TestStaleSentinelKeyIsUsedWhenRefreshFails(t *testing.T) {
