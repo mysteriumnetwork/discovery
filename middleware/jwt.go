@@ -73,10 +73,10 @@ func (j *JWTChecker) JWTAuthorized() func(*gin.Context) {
 func (j *JWTChecker) check(ctx context.Context, jwtToken string) error {
 	claims := jwt.MapClaims{}
 	verified, err := jwt.ParseWithClaims(jwtToken, claims, func(parsed *jwt.Token) (any, error) {
-		switch parsed.Method {
-		case jwt.SigningMethodRS256:
+		switch parsed.Method.(type) {
+		case *jwt.SigningMethodRSA:
 			return j.getPublicKey(ctx)
-		case jwt.SigningMethodHS256, jwt.SigningMethodHS384, jwt.SigningMethodHS512:
+		case *jwt.SigningMethodHMAC:
 			return []byte(j.Secret), nil
 		default:
 			return nil, errors.New("unsupported signing method")
@@ -89,7 +89,7 @@ func (j *JWTChecker) check(ctx context.Context, jwtToken string) error {
 		return errors.New("missing or expired token expiration")
 	}
 
-	if verified.Method != jwt.SigningMethodRS256 {
+	if _, sentinel := verified.Method.(*jwt.SigningMethodRSA); !sentinel {
 		log.Warn().Msg("old jwt token used")
 		return nil
 	}

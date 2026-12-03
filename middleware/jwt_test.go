@@ -111,6 +111,11 @@ func TestPriceConfigJWTAuthorization(t *testing.T) {
 		claims[tc.claim] = tc.value
 		require.Equal(t, http.StatusUnauthorized, request(http.MethodPost, sign(t, key, claims)), "invalid %s claim", tc.claim)
 	}
+	for _, method := range []jwt.SigningMethod{jwt.SigningMethodRS384, jwt.SigningMethodRS512} {
+		signed, err := jwt.NewWithClaims(method, newClaims()).SignedString(key)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, request(http.MethodGet, signed), method.Alg())
+	}
 	require.Equal(t, http.StatusUnauthorized, request(http.MethodPost, "invalid-token"))
 	require.EqualValues(t, 1, keyRequests.Load())
 
