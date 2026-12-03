@@ -1,0 +1,132 @@
+package middleware
+
+import (
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/golang-jwt/jwt/v4"
+	"github.com/google/uuid"
+	"github.com/mysteriumnetwork/discovery/price"
+	"github.com/mysteriumnetwork/discovery/price/pricingbyservice"
+	"github.com/mysteriumnetwork/token"
+	"github.com/stretchr/testify/require"
+)
+
+type testPriceConfig struct{}
+
+func (testPriceConfig) Get() (pricingbyservice.Config, error) {
+	return pricingbyservice.Config{}, nil
+}
+
+func (testPriceConfig) Update(pricingbyservice.Config) error { return nil }
+
+func TestPriceConfigJWTAuthorization(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const legacySecret = "legacy-test-secret"
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	var sentinelKey atomic.Pointer[rsa.PublicKey]
+	sentinelKey.Store(&key.PublicKey)
+	var keyRequests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/api/v1/auth/public/key" {
+			t.Errorf("unexpected Sentinel request %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		keyRequests.Add(1)
+		keyDER, err := x509.MarshalPKIXPublicKey(sentinelKey.Load())
+		if err != nil {
+			t.Errorf("marshal public key: %v", err)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: keyDER})
+		if err := json.NewEncoder(w).Encode(PublicKey{Key: base64.StdEncoding.EncodeToString(keyPEM)}); err != nil {
+			t.Errorf("encode public key response: %v", err)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	checker := NewJWTChecker(server.URL+"/", legacySecret)
+	router := gin.New()
+	price.NewAPIByService(nil, nil, testPriceConfig{}, checker).RegisterRoutes(router.Group("/api/v4"))
+	request := func(method, bearer string) int {
+		req := httptest.NewRequest(method, "/api/v4/prices/config", strings.NewReader(`{}`))
+		req.Header.Set("Authorization", "Bearer "+bearer)
+		resp := httptest.NewRecorder()
+		router.ServeHTTP(resp, req)
+		return resp.Code
+	}
+
+	expiresAt := time.Now().Add(time.Minute).Unix()
+	legacyToken, err := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{"exp": expiresAt}).SignedString([]byte(legacySecret))
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, request(http.MethodGet, legacyToken))
+	require.Zero(t, keyRequests.Load(), "legacy JWTs are verified without fetching Sentinel's key")
+
+	newClaims := func() jwt.MapClaims {
+		return jwt.MapClaims{
+			"iss": token.IssuerName,
+			"aud": []string{"discovery", "universe"},
+			"exp": expiresAt,
+			"sub": uuid.NewString(),
+			"jti": uuid.NewString(),
+		}
+	}
+	sign := func(t *testing.T, signingKey *rsa.PrivateKey, claims jwt.MapClaims) string {
+		t.Helper()
+		signed, err := jwt.NewWithClaims(jwt.SigningMethodRS256, claims).SignedString(signingKey)
+		require.NoError(t, err)
+		return signed
+	}
+	sentinelToken := sign(t, key, newClaims())
+	t.Run("both pricing routes", func(t *testing.T) {
+		for method, status := range map[string]int{http.MethodGet: http.StatusOK, http.MethodPost: http.StatusAccepted} {
+			t.Run(method, func(t *testing.T) {
+				t.Parallel()
+				require.Equal(t, status, request(method, sentinelToken))
+			})
+		}
+	})
+	require.EqualValues(t, 1, keyRequests.Load(), "concurrent requests share the cached key")
+
+	for _, tc := range []struct {
+		claim string
+		value any
+	}{
+		{"aud", []string{"universe"}},
+		{"iss", "other-issuer"},
+		{"exp", time.Now().Add(-time.Minute).Unix()},
+		{"exp", nil},
+		{"jti", "invalid"},
+		{"sub", "invalid"},
+	} {
+		claims := newClaims()
+		claims[tc.claim] = tc.value
+		require.Equal(t, http.StatusUnauthorized, request(http.MethodPost, sign(t, key, claims)), "invalid %s claim", tc.claim)
+	}
+	require.Equal(t, http.StatusUnauthorized, request(http.MethodPost, "invalid-token"))
+	require.EqualValues(t, 1, keyRequests.Load())
+
+	rotatedKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	sentinelKey.Store(&rotatedKey.PublicKey)
+	rotatedToken := sign(t, rotatedKey, newClaims())
+	require.Equal(t, http.StatusUnauthorized, request(http.MethodPost, rotatedToken))
+	checker.keyExpiresAt = time.Now().Add(-time.Second)
+	require.Equal(t, http.StatusAccepted, request(http.MethodPost, rotatedToken))
+	require.Equal(t, http.StatusUnauthorized, request(http.MethodPost, sentinelToken))
+	require.EqualValues(t, 2, keyRequests.Load())
+}

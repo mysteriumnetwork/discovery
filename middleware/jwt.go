@@ -1,29 +1,36 @@
 package middleware
 
 import (
+	"context"
+	"crypto/rsa"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/ioutil"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt/v4"
+	"github.com/google/uuid"
 	"github.com/mysteriumnetwork/token"
 	"github.com/rs/zerolog/log"
-	"io"
 )
 
-const discoveryAudienceName = "discovery"
+const (
+	discoveryAudienceName = "discovery"
+	sentinelKeyTTL        = 5 * time.Minute
+)
 
 type JWTChecker struct {
 	SentinelURL string
 	Secret      string
 
-	publicKey []byte
+	keyMu        sync.Mutex
+	publicKey    *rsa.PublicKey
+	keyExpiresAt time.Time
 }
 
 func NewJWTChecker(sentinelURL, oldjwtSecret string) *JWTChecker {
@@ -33,147 +40,102 @@ func NewJWTChecker(sentinelURL, oldjwtSecret string) *JWTChecker {
 	}
 }
 
-// JWTAuthorized is a temporary hack to support BOTH new and old ways to authorize with a token.
-// TODO: Eventually this should be fixed and only a single authorization method should be left
-// which would be the sentinel auth. The struct could also then be removed and replaced with
-// a simple middleware func.
+// JWTAuthorized accepts Sentinel JWTs and legacy Universe JWTs.
 func (j *JWTChecker) JWTAuthorized() func(*gin.Context) {
 	return func(c *gin.Context) {
-		authHeader := strings.Split(c.Request.Header.Get("Authorization"), "Bearer ")
-		if len(authHeader) != 2 {
-			c.AbortWithStatusJSON(
-				http.StatusUnauthorized,
-				map[string]string{
-					"error": "Malformed Token",
-				},
-			)
+		jwtToken, ok := strings.CutPrefix(c.GetHeader("Authorization"), "Bearer ")
+		if !ok {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "Malformed Token"})
 			return
 		}
 
-		jwtToken := authHeader[1]
-		if err := j.newCheck(jwtToken); err != nil {
-			log.Warn().Err(err).Msg("new jwt check failed")
-			if err := j.oldCheck(jwtToken); err != nil {
-				c.AbortWithStatusJSON(
-					http.StatusUnauthorized,
-					map[string]string{
-						"error": err.Error(),
-					},
-				)
-				return
-			} else {
-				log.Warn().Msg("old jwt token used")
-			}
+		if err := j.check(c.Request.Context(), jwtToken); err != nil {
+			log.Warn().Err(err).Msg("jwt check failed")
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+			return
 		}
 
 		c.Next()
 	}
 }
 
+func (j *JWTChecker) check(ctx context.Context, jwtToken string) error {
+	claims := jwt.MapClaims{}
+	verified, err := jwt.ParseWithClaims(jwtToken, claims, func(parsed *jwt.Token) (any, error) {
+		switch parsed.Method {
+		case jwt.SigningMethodRS256:
+			return j.getPublicKey(ctx)
+		case jwt.SigningMethodHS256, jwt.SigningMethodHS384, jwt.SigningMethodHS512:
+			return []byte(j.Secret), nil
+		default:
+			return nil, errors.New("unsupported signing method")
+		}
+	})
+	if err != nil {
+		return err
+	}
+	if !claims.VerifyExpiresAt(time.Now().Unix(), true) {
+		return errors.New("missing or expired token expiration")
+	}
+
+	if verified.Method != jwt.SigningMethodRS256 {
+		log.Warn().Msg("old jwt token used")
+		return nil
+	}
+
+	// Signature and claim validation use only the public key. Revoked tokens remain valid until expiry.
+	if !claims.VerifyIssuer(token.IssuerName, true) || !claims.VerifyAudience(discoveryAudienceName, true) {
+		return errors.New("unexpected Sentinel token issuer or audience")
+	}
+	for _, name := range []string{"sub", "jti"} {
+		value, _ := claims[name].(string)
+		if _, err := uuid.Parse(value); err != nil {
+			return fmt.Errorf("invalid Sentinel token %s claim", name)
+		}
+	}
+	return nil
+}
+
 type PublicKey struct {
 	Key string `json:"key_base64"`
 }
 
-func (j *JWTChecker) getPublicKey() ([]byte, error) {
-	if len(j.publicKey) > 0 {
+func (j *JWTChecker) getPublicKey(ctx context.Context) (*rsa.PublicKey, error) {
+	j.keyMu.Lock()
+	defer j.keyMu.Unlock()
+
+	if j.publicKey != nil && time.Now().Before(j.keyExpiresAt) {
 		return j.publicKey, nil
 	}
-	c := http.Client{Timeout: time.Second * 30}
-	resp, err := c.Get(fmt.Sprintf("%s/api/v1/auth/public/key", strings.TrimSuffix(j.SentinelURL, "/")))
+
+	url := strings.TrimSuffix(j.SentinelURL, "/") + "/api/v1/auth/public/key"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	client := http.Client{Timeout: 30 * time.Second}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("Sentinel public key returned HTTP %d", resp.StatusCode)
+	}
 
-	body, err := ioutil.ReadAll(resp.Body)
+	var payload PublicKey
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		return nil, fmt.Errorf("decode Sentinel public key response: %w", err)
+	}
+	keyPEM, err := base64.StdEncoding.DecodeString(payload.Key)
 	if err != nil {
-		return nil, fmt.Errorf("could not read response body: %w", err)
+		return nil, fmt.Errorf("decode Sentinel public key: %w", err)
 	}
-
-	var pb PublicKey
-	if err = json.Unmarshal(body, &pb); err != nil {
-		return nil, fmt.Errorf("could not unmarshal response body: %w", err)
-	}
-
-	got, err := base64.StdEncoding.DecodeString(pb.Key)
+	key, err := jwt.ParseRSAPublicKeyFromPEM(keyPEM)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("parse Sentinel public key: %w", err)
 	}
-	j.publicKey = got
-
-	return j.publicKey, nil
-}
-
-type Token struct {
-	Token string `json:"token"`
-}
-
-func (j *JWTChecker) valid(jwtToken string) (bool, error) {
-	c := http.Client{Timeout: time.Second * 30}
-
-	tokenBody, err := json.Marshal(
-		Token{Token: jwtToken},
-	)
-	if err != nil {
-		return false, err
-	}
-	resp, err := c.Post(fmt.Sprintf("%s/api/v1/token/validate", strings.TrimSuffix(j.SentinelURL, "/")), "application/json", body(string(tokenBody)))
-	if err != nil {
-		return false, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusOK {
-		return true, nil
-	}
-	if resp.StatusCode < 500 {
-		return false, nil
-	}
-
-	body, err := ioutil.ReadAll(resp.Body)
-	if err != nil {
-		return false, nil
-	}
-	log.Error().Str("response", string(body)).Msg("failed to validate token: error response from validation server")
-	return false, errors.New("failed to validate token: error response from validation server")
-}
-
-func (j *JWTChecker) newCheck(jtoken string) error {
-	if valid, err := j.valid(jtoken); err != nil {
-		return err
-	} else if !valid {
-		return errors.New("token invalid")
-	}
-
-	key, err := j.getPublicKey()
-	if err != nil {
-		return err
-	}
-
-	return token.NewValidatorJWT(key).ValidateForAudience(jtoken, discoveryAudienceName)
-}
-
-func (j *JWTChecker) oldCheck(jtoken string) error {
-	token, err := jwt.Parse(jtoken, func(token *jwt.Token) (any, error) {
-		if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
-			return nil, fmt.Errorf("Unexpected signing method: %v", token.Header["alg"])
-		}
-		return []byte(j.Secret), nil
-	})
-	if err != nil {
-		return errors.New("unauthorized")
-	}
-
-	if claims, ok := token.Claims.(jwt.MapClaims); ok && token.Valid {
-		if !claims.VerifyExpiresAt(time.Now().Unix(), true) {
-			return errors.New("expired")
-		}
-		return nil
-
-	}
-
-	return errors.New("token invalid")
-}
-
-func body(in string) io.Reader {
-	return strings.NewReader(in)
+	j.publicKey = key
+	j.keyExpiresAt = time.Now().Add(sentinelKeyTTL)
+	return key, nil
 }
