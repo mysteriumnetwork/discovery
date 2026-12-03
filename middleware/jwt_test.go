@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
@@ -10,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -20,6 +22,7 @@ import (
 	"github.com/mysteriumnetwork/discovery/price"
 	"github.com/mysteriumnetwork/discovery/price/pricingbyservice"
 	"github.com/mysteriumnetwork/token"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -46,16 +49,7 @@ func TestPriceConfigJWTAuthorization(t *testing.T) {
 			return
 		}
 		keyRequests.Add(1)
-		keyDER, err := x509.MarshalPKIXPublicKey(sentinelKey.Load())
-		if err != nil {
-			t.Errorf("marshal public key: %v", err)
-			w.WriteHeader(http.StatusInternalServerError)
-			return
-		}
-		keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: keyDER})
-		if err := json.NewEncoder(w).Encode(PublicKey{Key: base64.StdEncoding.EncodeToString(keyPEM)}); err != nil {
-			t.Errorf("encode public key response: %v", err)
-		}
+		servePublicKey(t, w, sentinelKey.Load())
 	}))
 	t.Cleanup(server.Close)
 
@@ -125,8 +119,96 @@ func TestPriceConfigJWTAuthorization(t *testing.T) {
 	sentinelKey.Store(&rotatedKey.PublicKey)
 	rotatedToken := sign(t, rotatedKey, newClaims())
 	require.Equal(t, http.StatusUnauthorized, request(http.MethodPost, rotatedToken))
-	checker.keyExpiresAt = time.Now().Add(-time.Second)
+	ageKeyCache(checker, sentinelKeyTTL)
 	require.Equal(t, http.StatusAccepted, request(http.MethodPost, rotatedToken))
 	require.Equal(t, http.StatusUnauthorized, request(http.MethodPost, sentinelToken))
 	require.EqualValues(t, 2, keyRequests.Load())
+}
+
+func TestSentinelKeyFetchDoesNotBlockRequests(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	release := make(chan struct{})
+	var keyRequests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		keyRequests.Add(1)
+		<-release
+		servePublicKey(t, w, &key.PublicKey)
+	}))
+	t.Cleanup(server.Close)
+	unblock := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(unblock)
+	checker := NewJWTChecker(server.URL, "")
+
+	var wg sync.WaitGroup
+	for range 10 {
+		wg.Go(func() {
+			got, err := checker.getPublicKey(context.Background())
+			if assert.NoError(t, err) {
+				assert.True(t, got.Equal(&key.PublicKey))
+			}
+		})
+	}
+	require.Eventually(t, func() bool { return keyRequests.Load() == 1 }, time.Second, time.Millisecond)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := checker.getPublicKey(ctx)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	case <-time.After(time.Second):
+		t.Fatal("a request waiting for a slow Sentinel ignored its context")
+	}
+
+	unblock()
+	wg.Wait()
+	require.EqualValues(t, 1, keyRequests.Load(), "waiting requests share one fetch")
+}
+
+func TestSentinelKeyFetchFailureIsNotRetriedImmediately(t *testing.T) {
+	var keyRequests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		keyRequests.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	t.Cleanup(server.Close)
+	checker := NewJWTChecker(server.URL, "")
+
+	for range 3 {
+		_, err := checker.getPublicKey(context.Background())
+		require.ErrorContains(t, err, "HTTP 500")
+	}
+	require.EqualValues(t, 1, keyRequests.Load())
+
+	ageKeyCache(checker, sentinelKeyRetryInterval)
+	_, err := checker.getPublicKey(context.Background())
+	require.ErrorContains(t, err, "HTTP 500")
+	require.EqualValues(t, 2, keyRequests.Load())
+}
+
+// servePublicKey writes key the way Sentinel's public key endpoint does.
+func servePublicKey(t *testing.T, w http.ResponseWriter, key *rsa.PublicKey) {
+	keyDER, err := x509.MarshalPKIXPublicKey(key)
+	if err != nil {
+		t.Errorf("marshal public key: %v", err)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: keyDER})
+	if err := json.NewEncoder(w).Encode(PublicKey{Key: base64.StdEncoding.EncodeToString(keyPEM)}); err != nil {
+		t.Errorf("encode public key response: %v", err)
+	}
+}
+
+// ageKeyCache moves the checker's key fetch timestamps back by d.
+func ageKeyCache(checker *JWTChecker, d time.Duration) {
+	checker.keyMu.Lock()
+	defer checker.keyMu.Unlock()
+	checker.keyFetchedAt = checker.keyFetchedAt.Add(-d)
+	checker.keyAttemptAt = checker.keyAttemptAt.Add(-d)
 }

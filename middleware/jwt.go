@@ -21,7 +21,15 @@ import (
 
 const (
 	discoveryAudienceName = "discovery"
-	sentinelKeyTTL        = 5 * time.Minute
+
+	// sentinelKeyTTL is how long a fetched Sentinel key is used before it is fetched again.
+	sentinelKeyTTL = 5 * time.Minute
+	// sentinelKeyRetryInterval is the minimum time between two Sentinel key fetches.
+	// A fetch can start before a token's signature is checked, so this also caps the
+	// Sentinel traffic that requests with forged tokens can cause.
+	sentinelKeyRetryInterval = 10 * time.Second
+	// sentinelKeyFetchTimeout bounds a single Sentinel key fetch.
+	sentinelKeyFetchTimeout = 10 * time.Second
 )
 
 type JWTChecker struct {
@@ -30,7 +38,10 @@ type JWTChecker struct {
 
 	keyMu        sync.Mutex
 	publicKey    *rsa.PublicKey
-	keyExpiresAt time.Time
+	keyFetchedAt time.Time     // when publicKey was fetched
+	keyAttemptAt time.Time     // when the last fetch started
+	keyErr       error         // why the last fetch failed; nil after a successful fetch
+	keyFetch     chan struct{} // closed when the running fetch ends; nil when none is running
 }
 
 func NewJWTChecker(sentinelURL, oldjwtSecret string) *JWTChecker {
@@ -100,21 +111,72 @@ type PublicKey struct {
 	Key string `json:"key_base64"`
 }
 
+// getPublicKey returns Sentinel's token signing key, fetching it when no key is cached
+// or the cached one is older than sentinelKeyTTL. The fetch runs in the background and
+// is shared by every request waiting for it: keyMu is never held during network I/O,
+// and each request stops waiting when its own context ends.
 func (j *JWTChecker) getPublicKey(ctx context.Context) (*rsa.PublicKey, error) {
 	j.keyMu.Lock()
-	defer j.keyMu.Unlock()
-
-	if j.publicKey != nil && time.Now().Before(j.keyExpiresAt) {
+	if j.publicKey != nil && time.Since(j.keyFetchedAt) < sentinelKeyTTL {
+		defer j.keyMu.Unlock()
 		return j.publicKey, nil
 	}
+	j.startKeyFetch()
+	fetch, err := j.keyFetch, j.keyErr
+	j.keyMu.Unlock()
+	if fetch == nil {
+		// The last fetch failed less than sentinelKeyRetryInterval ago.
+		return nil, err
+	}
 
+	select {
+	case <-fetch:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	j.keyMu.Lock()
+	defer j.keyMu.Unlock()
+	if j.keyErr != nil {
+		return nil, j.keyErr
+	}
+	return j.publicKey, nil
+}
+
+// startKeyFetch starts a background key fetch unless one is running or the last one
+// started less than sentinelKeyRetryInterval ago. The caller must hold keyMu.
+func (j *JWTChecker) startKeyFetch() {
+	if j.keyFetch != nil || time.Since(j.keyAttemptAt) < sentinelKeyRetryInterval {
+		return
+	}
+	done := make(chan struct{})
+	j.keyFetch = done
+	j.keyAttemptAt = time.Now()
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), sentinelKeyFetchTimeout)
+		defer cancel()
+		key, err := j.fetchPublicKey(ctx)
+
+		j.keyMu.Lock()
+		defer j.keyMu.Unlock()
+		if err != nil {
+			log.Warn().Err(err).Msg("failed to fetch Sentinel public key")
+			j.keyErr = err
+		} else {
+			j.publicKey, j.keyFetchedAt, j.keyErr = key, time.Now(), nil
+		}
+		j.keyFetch = nil
+		close(done)
+	}()
+}
+
+func (j *JWTChecker) fetchPublicKey(ctx context.Context) (*rsa.PublicKey, error) {
 	url := strings.TrimSuffix(j.SentinelURL, "/") + "/api/v1/auth/public/key"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
 	}
-	client := http.Client{Timeout: 30 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -135,7 +197,5 @@ func (j *JWTChecker) getPublicKey(ctx context.Context) (*rsa.PublicKey, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse Sentinel public key: %w", err)
 	}
-	j.publicKey = key
-	j.keyExpiresAt = time.Now().Add(sentinelKeyTTL)
 	return key, nil
 }
