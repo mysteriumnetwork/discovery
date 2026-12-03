@@ -123,10 +123,10 @@ func TestPriceConfigJWTAuthorization(t *testing.T) {
 	require.NoError(t, err)
 	sentinelKey.Store(&rotatedKey.PublicKey)
 	rotatedToken := sign(t, rotatedKey, newClaims())
-	require.Equal(t, http.StatusUnauthorized, request(http.MethodPost, rotatedToken))
-	ageKeyCache(checker, sentinelKeyTTL)
-	require.Equal(t, http.StatusAccepted, request(http.MethodPost, sentinelToken), "the stale key is used while it is refreshed")
-	require.Eventually(t, func() bool { return request(http.MethodPost, rotatedToken) == http.StatusAccepted }, time.Second, 10*time.Millisecond)
+	require.Equal(t, http.StatusUnauthorized, request(http.MethodPost, rotatedToken), "the key is not refetched within the retry interval")
+	require.EqualValues(t, 1, keyRequests.Load())
+	ageKeyCache(checker, sentinelKeyRetryInterval)
+	require.Equal(t, http.StatusAccepted, request(http.MethodPost, rotatedToken), "a token signed with a rotated key refetches the key")
 	require.Equal(t, http.StatusUnauthorized, request(http.MethodPost, sentinelToken))
 	require.EqualValues(t, 2, keyRequests.Load())
 }
@@ -149,7 +149,7 @@ func TestSentinelKeyFetchDoesNotBlockRequests(t *testing.T) {
 	var wg sync.WaitGroup
 	for range 10 {
 		wg.Go(func() {
-			got, err := checker.getPublicKey(context.Background())
+			got, err := checker.getPublicKey(context.Background(), false)
 			if assert.NoError(t, err) {
 				assert.True(t, got.Equal(&key.PublicKey))
 			}
@@ -161,7 +161,7 @@ func TestSentinelKeyFetchDoesNotBlockRequests(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		_, err := checker.getPublicKey(ctx)
+		_, err := checker.getPublicKey(ctx, false)
 		done <- err
 	}()
 	select {
@@ -186,13 +186,13 @@ func TestSentinelKeyFetchFailureIsNotRetriedImmediately(t *testing.T) {
 	checker := NewJWTChecker(server.URL, "")
 
 	for range 3 {
-		_, err := checker.getPublicKey(context.Background())
+		_, err := checker.getPublicKey(context.Background(), false)
 		require.ErrorContains(t, err, "HTTP 500")
 	}
 	require.EqualValues(t, 1, keyRequests.Load())
 
 	ageKeyCache(checker, sentinelKeyRetryInterval)
-	_, err := checker.getPublicKey(context.Background())
+	_, err := checker.getPublicKey(context.Background(), false)
 	require.ErrorContains(t, err, "HTTP 500")
 	require.EqualValues(t, 2, keyRequests.Load())
 }
@@ -212,13 +212,13 @@ func TestStaleSentinelKeyIsUsedWhenRefreshFails(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 	checker := NewJWTChecker(server.URL, "")
-	_, err = checker.getPublicKey(context.Background())
+	_, err = checker.getPublicKey(context.Background(), false)
 	require.NoError(t, err)
 
 	sentinelDown.Store(true)
 	ageKeyCache(checker, sentinelKeyTTL)
 	for range 2 {
-		got, err := checker.getPublicKey(context.Background())
+		got, err := checker.getPublicKey(context.Background(), false)
 		require.NoError(t, err)
 		require.True(t, got.Equal(&key.PublicKey))
 		waitForKeyFetch(t, checker)

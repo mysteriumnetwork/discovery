@@ -71,17 +71,19 @@ func (j *JWTChecker) JWTAuthorized() func(*gin.Context) {
 }
 
 func (j *JWTChecker) check(ctx context.Context, jwtToken string) error {
-	claims := jwt.MapClaims{}
-	verified, err := jwt.ParseWithClaims(jwtToken, claims, func(parsed *jwt.Token) (any, error) {
-		switch parsed.Method.(type) {
-		case *jwt.SigningMethodRSA:
-			return j.getPublicKey(ctx)
-		case *jwt.SigningMethodHMAC:
-			return []byte(j.Secret), nil
-		default:
-			return nil, errors.New("unsupported signing method")
-		}
+	var cachedKey *rsa.PublicKey
+	verified, claims, err := j.parse(jwtToken, func() (*rsa.PublicKey, error) {
+		key, err := j.getPublicKey(ctx, false)
+		cachedKey = key
+		return key, err
 	})
+	if cachedKey != nil && errors.Is(err, jwt.ErrTokenSignatureInvalid) {
+		// Sentinel may have rotated its key since it was cached. Like every key fetch,
+		// the refresh is rate limited, so forged signatures cannot force Sentinel requests.
+		if key, keyErr := j.getPublicKey(ctx, true); keyErr == nil && !key.Equal(cachedKey) {
+			verified, claims, err = j.parse(jwtToken, func() (*rsa.PublicKey, error) { return key, nil })
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -107,6 +109,22 @@ func (j *JWTChecker) check(ctx context.Context, jwtToken string) error {
 	return nil
 }
 
+// parse verifies jwtToken, using sentinelKey for RSA signatures and the legacy secret for HMAC ones.
+func (j *JWTChecker) parse(jwtToken string, sentinelKey func() (*rsa.PublicKey, error)) (*jwt.Token, jwt.MapClaims, error) {
+	claims := jwt.MapClaims{}
+	verified, err := jwt.ParseWithClaims(jwtToken, claims, func(parsed *jwt.Token) (any, error) {
+		switch parsed.Method.(type) {
+		case *jwt.SigningMethodRSA:
+			return sentinelKey()
+		case *jwt.SigningMethodHMAC:
+			return []byte(j.Secret), nil
+		default:
+			return nil, errors.New("unsupported signing method")
+		}
+	})
+	return verified, claims, err
+}
+
 type PublicKey struct {
 	Key string `json:"key_base64"`
 }
@@ -114,22 +132,24 @@ type PublicKey struct {
 // getPublicKey returns Sentinel's token signing key. A key older than sentinelKeyTTL is
 // still returned while a background fetch replaces it, so a Sentinel outage does not
 // reject tokens the cached key can verify. Requests wait only when no key is cached
-// yet: they share one fetch, keyMu is never held during network I/O, and each request
-// stops waiting when its own context ends.
-func (j *JWTChecker) getPublicKey(ctx context.Context) (*rsa.PublicKey, error) {
+// yet, or when refresh is set because the cached key did not verify a token: they
+// share one fetch, keyMu is never held during network I/O, and each request stops
+// waiting when its own context ends. A refresh within sentinelKeyRetryInterval of the
+// last fetch returns the cached key.
+func (j *JWTChecker) getPublicKey(ctx context.Context, refresh bool) (*rsa.PublicKey, error) {
 	j.keyMu.Lock()
 	key := j.publicKey
-	if key == nil || time.Since(j.keyFetchedAt) >= sentinelKeyTTL {
+	if refresh || key == nil || time.Since(j.keyFetchedAt) >= sentinelKeyTTL {
 		j.startKeyFetch()
 	}
 	fetch, err := j.keyFetch, j.keyErr
 	j.keyMu.Unlock()
-	if key != nil {
+	if fetch == nil || (key != nil && !refresh) {
+		if key == nil {
+			// The last fetch failed less than sentinelKeyRetryInterval ago.
+			return nil, err
+		}
 		return key, nil
-	}
-	if fetch == nil {
-		// The last fetch failed less than sentinelKeyRetryInterval ago.
-		return nil, err
 	}
 
 	select {
