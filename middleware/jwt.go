@@ -1,29 +1,52 @@
 package middleware
 
 import (
+	"context"
+	"crypto/rsa"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/ioutil"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt/v4"
+	"github.com/google/uuid"
 	"github.com/mysteriumnetwork/token"
 	"github.com/rs/zerolog/log"
-	"io"
 )
 
-const discoveryAudienceName = "discovery"
+const (
+	discoveryAudienceName = "discovery"
+
+	// sentinelKeyTTL is how long a fetched Sentinel key is used before it is fetched again.
+	sentinelKeyTTL = 5 * time.Minute
+	// sentinelKeyMaxAge is how long after its last successful fetch a Sentinel key is
+	// still trusted while refreshes fail. Past it, Sentinel tokens are rejected until a
+	// fetch succeeds, so an outage or a blocked key endpoint cannot keep a key that
+	// Sentinel has retired trusted indefinitely.
+	sentinelKeyMaxAge = time.Hour
+	// sentinelKeyRetryInterval is the minimum time between two Sentinel key fetches.
+	// A fetch can start before a token's signature is checked, so this also caps the
+	// Sentinel traffic that requests with forged tokens can cause.
+	sentinelKeyRetryInterval = 10 * time.Second
+	// sentinelKeyFetchTimeout bounds a single Sentinel key fetch.
+	sentinelKeyFetchTimeout = 10 * time.Second
+)
 
 type JWTChecker struct {
 	SentinelURL string
 	Secret      string
 
-	publicKey []byte
+	keyMu        sync.Mutex
+	publicKey    *rsa.PublicKey
+	keyFetchedAt time.Time     // when publicKey was fetched
+	keyAttemptAt time.Time     // when the last fetch started
+	keyErr       error         // why the last fetch failed; nil after a successful fetch
+	keyFetch     chan struct{} // closed when the running fetch ends; nil when none is running
 }
 
 func NewJWTChecker(sentinelURL, oldjwtSecret string) *JWTChecker {
@@ -33,147 +56,192 @@ func NewJWTChecker(sentinelURL, oldjwtSecret string) *JWTChecker {
 	}
 }
 
-// JWTAuthorized is a temporary hack to support BOTH new and old ways to authorize with a token.
-// TODO: Eventually this should be fixed and only a single authorization method should be left
-// which would be the sentinel auth. The struct could also then be removed and replaced with
-// a simple middleware func.
+// JWTAuthorized accepts Sentinel JWTs and legacy Universe JWTs.
 func (j *JWTChecker) JWTAuthorized() func(*gin.Context) {
 	return func(c *gin.Context) {
-		authHeader := strings.Split(c.Request.Header.Get("Authorization"), "Bearer ")
-		if len(authHeader) != 2 {
-			c.AbortWithStatusJSON(
-				http.StatusUnauthorized,
-				map[string]string{
-					"error": "Malformed Token",
-				},
-			)
+		scheme, jwtToken, ok := strings.Cut(c.GetHeader("Authorization"), " ")
+		if !ok || !strings.EqualFold(scheme, "Bearer") {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "Malformed Token"})
 			return
 		}
 
-		jwtToken := authHeader[1]
-		if err := j.newCheck(jwtToken); err != nil {
-			log.Warn().Err(err).Msg("new jwt check failed")
-			if err := j.oldCheck(jwtToken); err != nil {
-				c.AbortWithStatusJSON(
-					http.StatusUnauthorized,
-					map[string]string{
-						"error": err.Error(),
-					},
-				)
-				return
-			} else {
-				log.Warn().Msg("old jwt token used")
-			}
+		if err := j.check(c.Request.Context(), jwtToken); err != nil {
+			log.Warn().Err(err).Msg("jwt check failed")
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+			return
 		}
 
 		c.Next()
 	}
 }
 
+func (j *JWTChecker) check(ctx context.Context, jwtToken string) error {
+	var cachedKey *rsa.PublicKey
+	verified, claims, err := j.parse(jwtToken, func() (*rsa.PublicKey, error) {
+		key, err := j.getPublicKey(ctx, false)
+		cachedKey = key
+		return key, err
+	})
+	if cachedKey != nil && errors.Is(err, jwt.ErrTokenSignatureInvalid) {
+		// Sentinel may have rotated its key since it was cached. Like every key fetch,
+		// the refresh is rate limited, so forged signatures cannot force Sentinel requests.
+		if key, keyErr := j.getPublicKey(ctx, true); keyErr == nil && !key.Equal(cachedKey) {
+			verified, claims, err = j.parse(jwtToken, func() (*rsa.PublicKey, error) { return key, nil })
+		}
+	}
+	if err != nil {
+		return err
+	}
+	if !claims.VerifyExpiresAt(time.Now().Unix(), true) {
+		return errors.New("missing or expired token expiration")
+	}
+
+	if _, sentinel := verified.Method.(*jwt.SigningMethodRSA); !sentinel {
+		log.Warn().Msg("old jwt token used")
+		return nil
+	}
+
+	// Signature and claim validation use only the public key. Revoked tokens remain valid until expiry.
+	if !claims.VerifyIssuer(token.IssuerName, true) || !claims.VerifyAudience(discoveryAudienceName, true) {
+		return errors.New("unexpected Sentinel token issuer or audience")
+	}
+	for _, name := range []string{"sub", "jti"} {
+		value, _ := claims[name].(string)
+		if _, err := uuid.Parse(value); err != nil {
+			return fmt.Errorf("invalid Sentinel token %s claim", name)
+		}
+	}
+	return nil
+}
+
+// parse verifies jwtToken, using sentinelKey for RSA signatures and the legacy secret for HMAC ones.
+func (j *JWTChecker) parse(jwtToken string, sentinelKey func() (*rsa.PublicKey, error)) (*jwt.Token, jwt.MapClaims, error) {
+	claims := jwt.MapClaims{}
+	verified, err := jwt.ParseWithClaims(jwtToken, claims, func(parsed *jwt.Token) (any, error) {
+		switch parsed.Method.(type) {
+		case *jwt.SigningMethodRSA:
+			return sentinelKey()
+		case *jwt.SigningMethodHMAC:
+			if j.Secret == "" {
+				// An empty HMAC key would verify tokens anyone can sign.
+				return nil, errors.New("legacy JWTs are disabled: UNIVERSE_JWT_SECRET is empty")
+			}
+			return []byte(j.Secret), nil
+		default:
+			return nil, errors.New("unsupported signing method")
+		}
+	})
+	return verified, claims, err
+}
+
 type PublicKey struct {
 	Key string `json:"key_base64"`
 }
 
-func (j *JWTChecker) getPublicKey() ([]byte, error) {
-	if len(j.publicKey) > 0 {
-		return j.publicKey, nil
+// getPublicKey returns Sentinel's token signing key. A key older than sentinelKeyTTL is
+// still returned while a background fetch replaces it, so a short Sentinel outage does
+// not reject tokens the cached key can verify; past sentinelKeyMaxAge it is no longer
+// returned. Requests wait only when no usable key is cached, or when refresh is set
+// because the cached key did not verify a token: they share one fetch, keyMu is never
+// held during network I/O, and each request stops waiting when its own context ends.
+// A refresh within sentinelKeyRetryInterval of the last fetch returns the cached key.
+func (j *JWTChecker) getPublicKey(ctx context.Context, refresh bool) (*rsa.PublicKey, error) {
+	j.keyMu.Lock()
+	key := j.usableKey()
+	if refresh || key == nil || time.Since(j.keyFetchedAt) >= sentinelKeyTTL {
+		j.startKeyFetch()
 	}
-	c := http.Client{Timeout: time.Second * 30}
-	resp, err := c.Get(fmt.Sprintf("%s/api/v1/auth/public/key", strings.TrimSuffix(j.SentinelURL, "/")))
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	body, err := ioutil.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("could not read response body: %w", err)
-	}
-
-	var pb PublicKey
-	if err = json.Unmarshal(body, &pb); err != nil {
-		return nil, fmt.Errorf("could not unmarshal response body: %w", err)
+	fetch := j.keyFetch
+	j.keyMu.Unlock()
+	if key != nil && (!refresh || fetch == nil) {
+		return key, nil
 	}
 
-	got, err := base64.StdEncoding.DecodeString(pb.Key)
-	if err != nil {
-		return nil, err
-	}
-	j.publicKey = got
-
-	return j.publicKey, nil
-}
-
-type Token struct {
-	Token string `json:"token"`
-}
-
-func (j *JWTChecker) valid(jwtToken string) (bool, error) {
-	c := http.Client{Timeout: time.Second * 30}
-
-	tokenBody, err := json.Marshal(
-		Token{Token: jwtToken},
-	)
-	if err != nil {
-		return false, err
-	}
-	resp, err := c.Post(fmt.Sprintf("%s/api/v1/token/validate", strings.TrimSuffix(j.SentinelURL, "/")), "application/json", body(string(tokenBody)))
-	if err != nil {
-		return false, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusOK {
-		return true, nil
-	}
-	if resp.StatusCode < 500 {
-		return false, nil
-	}
-
-	body, err := ioutil.ReadAll(resp.Body)
-	if err != nil {
-		return false, nil
-	}
-	log.Error().Str("response", string(body)).Msg("failed to validate token: error response from validation server")
-	return false, errors.New("failed to validate token: error response from validation server")
-}
-
-func (j *JWTChecker) newCheck(jtoken string) error {
-	if valid, err := j.valid(jtoken); err != nil {
-		return err
-	} else if !valid {
-		return errors.New("token invalid")
-	}
-
-	key, err := j.getPublicKey()
-	if err != nil {
-		return err
-	}
-
-	return token.NewValidatorJWT(key).ValidateForAudience(jtoken, discoveryAudienceName)
-}
-
-func (j *JWTChecker) oldCheck(jtoken string) error {
-	token, err := jwt.Parse(jtoken, func(token *jwt.Token) (any, error) {
-		if _, ok := token.Method.(*jwt.SigningMethodHMAC); !ok {
-			return nil, fmt.Errorf("Unexpected signing method: %v", token.Header["alg"])
+	if fetch != nil {
+		select {
+		case <-fetch:
+		case <-ctx.Done():
+			return nil, ctx.Err()
 		}
-		return []byte(j.Secret), nil
-	})
-	if err != nil {
-		return errors.New("unauthorized")
 	}
+	j.keyMu.Lock()
+	defer j.keyMu.Unlock()
+	if key := j.usableKey(); key != nil {
+		return key, nil
+	}
+	err := j.keyErr
+	if err == nil {
+		err = errors.New("no Sentinel public key fetched")
+	}
+	if j.publicKey != nil {
+		return nil, fmt.Errorf("Sentinel public key was fetched more than %s ago: %w", sentinelKeyMaxAge, err)
+	}
+	return nil, err
+}
 
-	if claims, ok := token.Claims.(jwt.MapClaims); ok && token.Valid {
-		if !claims.VerifyExpiresAt(time.Now().Unix(), true) {
-			return errors.New("expired")
-		}
+// usableKey returns the cached key unless its last successful fetch was more than
+// sentinelKeyMaxAge ago. The caller must hold keyMu.
+func (j *JWTChecker) usableKey() *rsa.PublicKey {
+	if time.Since(j.keyFetchedAt) >= sentinelKeyMaxAge {
 		return nil
-
 	}
-
-	return errors.New("token invalid")
+	return j.publicKey
 }
 
-func body(in string) io.Reader {
-	return strings.NewReader(in)
+// startKeyFetch starts a background key fetch unless one is running or the last one
+// started less than sentinelKeyRetryInterval ago. The caller must hold keyMu.
+func (j *JWTChecker) startKeyFetch() {
+	if j.keyFetch != nil || time.Since(j.keyAttemptAt) < sentinelKeyRetryInterval {
+		return
+	}
+	done := make(chan struct{})
+	j.keyFetch = done
+	j.keyAttemptAt = time.Now()
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), sentinelKeyFetchTimeout)
+		defer cancel()
+		key, err := j.fetchPublicKey(ctx)
+
+		j.keyMu.Lock()
+		defer j.keyMu.Unlock()
+		if err != nil {
+			log.Warn().Err(err).Msg("failed to fetch Sentinel public key")
+			j.keyErr = err
+		} else {
+			j.publicKey, j.keyFetchedAt, j.keyErr = key, time.Now(), nil
+		}
+		j.keyFetch = nil
+		close(done)
+	}()
+}
+
+func (j *JWTChecker) fetchPublicKey(ctx context.Context) (*rsa.PublicKey, error) {
+	url := strings.TrimSuffix(j.SentinelURL, "/") + "/api/v1/auth/public/key"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("Sentinel public key returned HTTP %d", resp.StatusCode)
+	}
+
+	var payload PublicKey
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		return nil, fmt.Errorf("decode Sentinel public key response: %w", err)
+	}
+	keyPEM, err := base64.StdEncoding.DecodeString(payload.Key)
+	if err != nil {
+		return nil, fmt.Errorf("decode Sentinel public key: %w", err)
+	}
+	key, err := jwt.ParseRSAPublicKeyFromPEM(keyPEM)
+	if err != nil {
+		return nil, fmt.Errorf("parse Sentinel public key: %w", err)
+	}
+	return key, nil
 }
