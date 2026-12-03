@@ -24,6 +24,11 @@ const (
 
 	// sentinelKeyTTL is how long a fetched Sentinel key is used before it is fetched again.
 	sentinelKeyTTL = 5 * time.Minute
+	// sentinelKeyMaxAge is how long after its last successful fetch a Sentinel key is
+	// still trusted while refreshes fail. Past it, Sentinel tokens are rejected until a
+	// fetch succeeds, so an outage or a blocked key endpoint cannot keep a key that
+	// Sentinel has retired trusted indefinitely.
+	sentinelKeyMaxAge = time.Hour
 	// sentinelKeyRetryInterval is the minimum time between two Sentinel key fetches.
 	// A fetch can start before a token's signature is checked, so this also caps the
 	// Sentinel traffic that requests with forged tokens can cause.
@@ -134,39 +139,53 @@ type PublicKey struct {
 }
 
 // getPublicKey returns Sentinel's token signing key. A key older than sentinelKeyTTL is
-// still returned while a background fetch replaces it, so a Sentinel outage does not
-// reject tokens the cached key can verify. Requests wait only when no key is cached
-// yet, or when refresh is set because the cached key did not verify a token: they
-// share one fetch, keyMu is never held during network I/O, and each request stops
-// waiting when its own context ends. A refresh within sentinelKeyRetryInterval of the
-// last fetch returns the cached key.
+// still returned while a background fetch replaces it, so a short Sentinel outage does
+// not reject tokens the cached key can verify; past sentinelKeyMaxAge it is no longer
+// returned. Requests wait only when no usable key is cached, or when refresh is set
+// because the cached key did not verify a token: they share one fetch, keyMu is never
+// held during network I/O, and each request stops waiting when its own context ends.
+// A refresh within sentinelKeyRetryInterval of the last fetch returns the cached key.
 func (j *JWTChecker) getPublicKey(ctx context.Context, refresh bool) (*rsa.PublicKey, error) {
 	j.keyMu.Lock()
-	key := j.publicKey
+	key := j.usableKey()
 	if refresh || key == nil || time.Since(j.keyFetchedAt) >= sentinelKeyTTL {
 		j.startKeyFetch()
 	}
-	fetch, err := j.keyFetch, j.keyErr
+	fetch := j.keyFetch
 	j.keyMu.Unlock()
-	if fetch == nil || (key != nil && !refresh) {
-		if key == nil {
-			// The last fetch failed less than sentinelKeyRetryInterval ago.
-			return nil, err
-		}
+	if key != nil && (!refresh || fetch == nil) {
 		return key, nil
 	}
 
-	select {
-	case <-fetch:
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	if fetch != nil {
+		select {
+		case <-fetch:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
 	j.keyMu.Lock()
 	defer j.keyMu.Unlock()
-	if j.publicKey == nil {
-		return nil, j.keyErr
+	if key := j.usableKey(); key != nil {
+		return key, nil
 	}
-	return j.publicKey, nil
+	err := j.keyErr
+	if err == nil {
+		err = errors.New("no Sentinel public key fetched")
+	}
+	if j.publicKey != nil {
+		return nil, fmt.Errorf("Sentinel public key was fetched more than %s ago: %w", sentinelKeyMaxAge, err)
+	}
+	return nil, err
+}
+
+// usableKey returns the cached key unless its last successful fetch was more than
+// sentinelKeyMaxAge ago. The caller must hold keyMu.
+func (j *JWTChecker) usableKey() *rsa.PublicKey {
+	if time.Since(j.keyFetchedAt) >= sentinelKeyMaxAge {
+		return nil
+	}
+	return j.publicKey
 }
 
 // startKeyFetch starts a background key fetch unless one is running or the last one

@@ -213,14 +213,7 @@ func TestSentinelKeyFetchFailureIsNotRetriedImmediately(t *testing.T) {
 func TestSentinelKeyFetchFailures(t *testing.T) {
 	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	require.NoError(t, err)
-	signed, err := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{
-		"iss": token.IssuerName,
-		"aud": []string{"discovery"},
-		"exp": time.Now().Add(time.Minute).Unix(),
-		"sub": uuid.NewString(),
-		"jti": uuid.NewString(),
-	}).SignedString(rsaKey)
-	require.NoError(t, err)
+	signed := signSentinelToken(t, rsaKey)
 	ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
 	ecDER, err := x509.MarshalPKIXPublicKey(&ecKey.PublicKey)
@@ -256,9 +249,10 @@ func TestSentinelKeyFetchFailures(t *testing.T) {
 	}
 }
 
-func TestStaleSentinelKeyIsUsedWhenRefreshFails(t *testing.T) {
+func TestStaleSentinelKeyIsTrustedForLimitedTime(t *testing.T) {
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	require.NoError(t, err)
+	signed := signSentinelToken(t, key)
 	var sentinelDown atomic.Bool
 	var keyRequests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -271,18 +265,24 @@ func TestStaleSentinelKeyIsUsedWhenRefreshFails(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 	checker := NewJWTChecker(server.URL, "")
-	_, err = checker.getPublicKey(context.Background(), false)
-	require.NoError(t, err)
+	require.NoError(t, checker.check(context.Background(), signed))
 
 	sentinelDown.Store(true)
 	ageKeyCache(checker, sentinelKeyTTL)
 	for range 2 {
-		got, err := checker.getPublicKey(context.Background(), false)
-		require.NoError(t, err)
-		require.True(t, got.Equal(&key.PublicKey))
+		require.NoError(t, checker.check(context.Background(), signed), "a stale key is trusted while refreshes fail")
 		waitForKeyFetch(t, checker)
 	}
 	require.EqualValues(t, 2, keyRequests.Load(), "the failed refresh is not retried immediately")
+
+	ageKeyCache(checker, sentinelKeyMaxAge)
+	require.ErrorContains(t, checker.check(context.Background(), signed), "fetched more than 1h0m0s ago: Sentinel public key returned HTTP 503")
+	require.EqualValues(t, 3, keyRequests.Load())
+
+	sentinelDown.Store(false)
+	ageKeyCache(checker, sentinelKeyRetryInterval)
+	require.NoError(t, checker.check(context.Background(), signed), "the key is trusted again once a fetch succeeds")
+	require.EqualValues(t, 4, keyRequests.Load())
 }
 
 func TestLegacyJWTsAreRejectedWithoutSecret(t *testing.T) {
@@ -290,6 +290,20 @@ func TestLegacyJWTsAreRejectedWithoutSecret(t *testing.T) {
 	require.NoError(t, err)
 	checker := NewJWTChecker("http://sentinel.invalid", "")
 	require.Error(t, checker.check(context.Background(), forged), "an empty secret must not verify tokens signed with an empty key")
+}
+
+// signSentinelToken returns a valid Sentinel token for discovery signed with key.
+func signSentinelToken(t *testing.T, key *rsa.PrivateKey) string {
+	t.Helper()
+	signed, err := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{
+		"iss": token.IssuerName,
+		"aud": []string{"discovery"},
+		"exp": time.Now().Add(time.Minute).Unix(),
+		"sub": uuid.NewString(),
+		"jti": uuid.NewString(),
+	}).SignedString(key)
+	require.NoError(t, err)
+	return signed
 }
 
 // servePublicKey writes key the way Sentinel's public key endpoint does.
