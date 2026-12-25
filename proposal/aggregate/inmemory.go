@@ -37,7 +37,7 @@ type record struct {
 
 func NewRepository(proposalsHardLimitPerCountry, proposalsSoftLimitPerCountry int) *Repository {
 	return &Repository{
-		expirationDuration:           3*time.Minute + 10*time.Second,
+		expirationDuration:           v3.ExpirationDuration,
 		expirationJobDelay:           20 * time.Second,
 		proposals:                    make(map[string]record),
 		proposalsHardLimitPerCountry: proposalsHardLimitPerCountry,
