@@ -8,6 +8,15 @@ import (
 	"encoding/json"
 	"math/big"
 	"reflect"
+	"time"
+)
+
+const (
+	// PingInterval is how often nodes announce their proposals by default (discovery.ping in the node).
+	PingInterval = 3 * time.Minute
+	// ExpirationDuration is how long a proposal stays listed after its last ping.
+	// A provider is dropped after two missed pings in a row: a single lost ping must not remove it.
+	ExpirationDuration = 2*PingInterval + 30*time.Second
 )
 
 type ProposalPingMessage struct {
