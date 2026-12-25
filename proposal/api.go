@@ -17,6 +17,7 @@ import (
 type API struct {
 	service                  *Service
 	proposalsCache           *persist.MemoryStore
+	providerLookupsCache     *persist.MemoryStore
 	countriesCache           *persist.MemoryStore
 	aggregatedProposalsCache *persist.MemoryStore
 	proposalsCacheTTL        time.Duration
@@ -34,6 +35,8 @@ func NewAPI(service *Service,
 	if proposalsCacheTTL > 0 {
 		a.proposalsCache = persist.NewMemoryStore(proposalsCacheTTL)
 		a.proposalsCache.Cache.SetCacheSizeLimit(proposalsCacheLimit)
+		a.providerLookupsCache = persist.NewMemoryStore(proposalsCacheTTL)
+		a.providerLookupsCache.Cache.SetCacheSizeLimit(proposalsCacheLimit)
 		a.countriesCache = persist.NewMemoryStore(proposalsCacheTTL)
 		a.countriesCache.Cache.SetCacheSizeLimit(countriesCacheLimit)
 		a.aggregatedProposalsCache = persist.NewMemoryStore(proposalsCacheTTL)
@@ -63,7 +66,7 @@ func NewAPI(service *Service,
 func (a *API) Proposals(c *gin.Context) {
 	opts := a.proposalArgs(c)
 
-	c.JSON(http.StatusOK, a.service.List(opts, true))
+	respondJSON(c, a.service.List(opts, true))
 }
 
 // AllProposals list all proposals for internal use.
@@ -87,7 +90,7 @@ func (a *API) Proposals(c *gin.Context) {
 func (a *API) AllProposals(c *gin.Context) {
 	opts := a.proposalArgs(c)
 
-	c.JSON(http.StatusOK, a.service.List(opts, false))
+	respondJSON(c, a.service.List(opts, false))
 }
 
 // AggregatedProposals list aggregated proposals.
@@ -112,7 +115,7 @@ func (a *API) AllProposals(c *gin.Context) {
 func (a *API) AggregatedProposals(c *gin.Context) {
 	opts := a.proposalArgs(c)
 
-	c.JSON(http.StatusOK, a.service.ListAggregated(opts))
+	respondJSON(c, a.service.ListAggregated(opts))
 }
 
 // CountriesNumbers list number of providers in each country.
@@ -139,14 +142,13 @@ func (a *API) CountriesNumbers(c *gin.Context) {
 }
 
 func (a *API) RegisterRoutes(r gin.IRoutes) {
-	cacheStrategy := a.newCacheStrategy()
 	if a.proposalsCacheTTL > 0 {
 		r.GET(
 			"/countries",
 			cache.Cache(
 				a.countriesCache,
 				a.proposalsCacheTTL,
-				cache.WithCacheStrategyByRequest(cacheStrategy),
+				cache.WithCacheStrategyByRequest(countriesCacheStrategy),
 			),
 			a.CountriesNumbers,
 		)
@@ -155,7 +157,7 @@ func (a *API) RegisterRoutes(r gin.IRoutes) {
 			cache.Cache(
 				a.proposalsCache,
 				a.proposalsCacheTTL,
-				cache.WithCacheStrategyByRequest(cacheStrategy),
+				cache.WithCacheStrategyByRequest(a.proposalsCacheStrategy),
 			),
 			a.Proposals,
 		)
@@ -167,14 +169,13 @@ func (a *API) RegisterRoutes(r gin.IRoutes) {
 }
 
 func (a *API) RegisterInternalRoutes(r gin.IRoutes) {
-	cacheStrategy := a.newCacheStrategy()
 	if a.proposalsCacheTTL > 0 {
 		r.GET(
 			"/proposals",
 			cache.Cache(
 				a.proposalsCache,
 				a.proposalsCacheTTL,
-				cache.WithCacheStrategyByRequest(cacheStrategy),
+				cache.WithCacheStrategyByRequest(a.proposalsCacheStrategy),
 			),
 			a.AllProposals,
 		)
@@ -182,7 +183,7 @@ func (a *API) RegisterInternalRoutes(r gin.IRoutes) {
 			cache.Cache(
 				a.aggregatedProposalsCache,
 				a.proposalsCacheTTL,
-				cache.WithCacheStrategyByRequest(cacheStrategy),
+				cache.WithCacheStrategyByRequest(a.proposalsCacheStrategy),
 			),
 			a.AggregatedProposals)
 	} else {
@@ -244,10 +245,18 @@ func (a *API) proposalArgs(c *gin.Context) ListOpts {
 	return opts
 }
 
-func (a *API) newCacheStrategy() cache.GetCacheStrategyByRequest {
-	return func(c *gin.Context) (bool, cache.Strategy) {
-		return true, cache.Strategy{
-			CacheKey: c.Request.RequestURI,
-		}
+func countriesCacheStrategy(c *gin.Context) (bool, cache.Strategy) {
+	return true, cache.Strategy{CacheKey: c.Request.RequestURI}
+}
+
+func (a *API) proposalsCacheStrategy(c *gin.Context) (bool, cache.Strategy) {
+	strategy := cache.Strategy{CacheKey: c.Request.RequestURI}
+	if acceptsGzip(c.Request) {
+		strategy.CacheKey = "gzip:" + strategy.CacheKey
 	}
+	// Lookups of single providers are small but numerous: in a shared store they would evict the big lists.
+	if _, ok := c.GetQueryArray("provider_id"); ok {
+		strategy.CacheStore = a.providerLookupsCache
+	}
+	return true, strategy
 }
