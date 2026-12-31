@@ -1,6 +1,7 @@
 package aggregate
 
 import (
+	"github.com/mysteriumnetwork/discovery/quality"
 	"github.com/mysteriumnetwork/discovery/quality/oracleapi"
 )
 
@@ -17,16 +18,16 @@ var emptyQuality = oracleapi.DetailedQuality{
 	RestrictedNode:   true,
 }
 
-func EnhanceWithMetrics(proposals []Proposal, or map[string]*oracleapi.DetailedQuality, f Filters) (res []Proposal) {
+func EnhanceWithMetrics(proposals []Proposal, or quality.Ratings, f Filters) (res []Proposal) {
 	for _, p := range proposals {
-		if len(or) == 0 {
+		if or.Empty() {
 			res = append(res, p)
 			continue
 		}
 
 		q := &emptyQuality
 		for _, s := range []string{"data_transfer", "scraping", "wireguard", "dvpn", "monitoring"} {
-			if pq, ok := or[p.ProviderID+"."+s]; ok {
+			if pq, ok := or.Get(p.ProviderID + "." + s); ok {
 				q = pq
 				break
 			}

@@ -12,7 +12,7 @@ import (
 	"time"
 
 	v3 "github.com/mysteriumnetwork/discovery/proposal/v3"
-	"github.com/mysteriumnetwork/discovery/quality/oracleapi"
+	"github.com/mysteriumnetwork/discovery/quality"
 )
 
 var ErrProposalIncompatible = errors.New("compatibility too low")
@@ -119,7 +119,7 @@ func (r *Repository) ListCountriesNumbers(opts repoListOpts) map[string]int {
 	return res
 }
 
-func (r *Repository) Metadata(opts repoMetadataOpts, or map[string]*oracleapi.DetailedQuality) (res []v3.Metadata) {
+func (r *Repository) Metadata(opts repoMetadataOpts, or quality.Ratings) (res []v3.Metadata) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
@@ -127,7 +127,7 @@ func (r *Repository) Metadata(opts repoMetadataOpts, or map[string]*oracleapi.De
 		whitelisted := false
 		monitoringFailed := false
 
-		q, ok := or[p.proposal.Key()]
+		q, ok := or.Get(p.proposal.Key())
 		if ok {
 			monitoringFailed = q.MonitoringFailed
 		}

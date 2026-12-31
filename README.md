@@ -27,6 +27,7 @@ MYSTERIUM_LOG_MODE=json
 PORT=8080
 QUALITY_ORACLE_URL=https://testnet3-quality.mysterium.network
 QUALITY_CACHE_TTL=20s
+QUALITY_ORACLE_DISABLED=false # true: never call the oracle, list all providers with the best quality and monitoring passed
 BROKER_URL=nats://testnet3-broker.mysterium.network
 UNIVERSE_JWT_SECRET=Some_Secret
 REDIS_ADDRESS=redis:6379
