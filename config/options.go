@@ -16,8 +16,9 @@ import (
 type Options struct {
 	LogLevel string
 
-	QualityOracleURL url.URL
-	QualityCacheTTL  time.Duration
+	QualityOracleURL      url.URL
+	QualityOracleDisabled bool
+	QualityCacheTTL       time.Duration
 
 	BrokerURL []url.URL
 
@@ -47,6 +48,11 @@ func ReadDiscovery() (*Options, error) {
 	qualityOracleURL, err := RequiredEnvURL("QUALITY_ORACLE_URL")
 	if err != nil {
 		return nil, err
+	}
+	// Parsed strictly: a typo must not silently leave the oracle enabled.
+	qualityOracleDisabled, err := strconv.ParseBool(OptionalEnv("QUALITY_ORACLE_DISABLED", "false"))
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse QUALITY_ORACLE_DISABLED: %w", err)
 	}
 	qualityCacheTTL, err := RequiredEnvDuration("QUALITY_CACHE_TTL")
 	if err != nil {
@@ -95,6 +101,7 @@ func ReadDiscovery() (*Options, error) {
 
 	return &Options{
 		QualityOracleURL:             *qualityOracleURL,
+		QualityOracleDisabled:        qualityOracleDisabled,
 		QualityCacheTTL:              *qualityCacheTTL,
 		BrokerURL:                    brokerURL,
 		MaxRequestsLimit:             limit,

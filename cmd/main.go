@@ -66,6 +66,10 @@ func main() {
 	aggregatedRepo := aggregate.NewRepository(cfg.ProposalsHardLimitPerCountry, cfg.ProposalsSoftLimitPerCountry)
 	qualityOracleAPI := oracleapi.New(cfg.QualityOracleURL.String())
 	qualityService := quality.NewService(qualityOracleAPI, cfg.QualityCacheTTL)
+	if cfg.QualityOracleDisabled {
+		log.Warn().Msg("Quality oracle is disabled, all providers get the best quality")
+		qualityService = quality.NewBestQualityService()
+	}
 	proposalService := proposal.NewService(proposalRepo, aggregatedRepo, qualityService)
 	go proposalService.StartExpirationJob()
 	defer proposalService.Shutdown()

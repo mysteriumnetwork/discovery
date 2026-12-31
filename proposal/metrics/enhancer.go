@@ -9,7 +9,7 @@ import (
 )
 
 type OracleResponses struct {
-	QualityResponse map[string]*oracleapi.DetailedQuality
+	QualityResponse quality.Ratings
 }
 
 func (or *OracleResponses) Load(qualityService *quality.Service) {
@@ -33,7 +33,7 @@ var emptyQuality = oracleapi.DetailedQuality{
 	RestrictedNode:   true,
 }
 
-func EnhanceWithMetrics(proposals []v3.Proposal, or map[string]*oracleapi.DetailedQuality, f Filters) (res []v3.Proposal) {
+func EnhanceWithMetrics(proposals []v3.Proposal, or quality.Ratings, f Filters) (res []v3.Proposal) {
 	for _, p := range proposals {
 		key := p.Key()
 
@@ -42,12 +42,12 @@ func EnhanceWithMetrics(proposals []v3.Proposal, or map[string]*oracleapi.Detail
 			key = p.ProviderID + ".scraping"
 		}
 
-		if len(or) == 0 {
+		if or.Empty() {
 			res = append(res, p)
 			continue
 		}
 
-		q, ok := or[key]
+		q, ok := or.Get(key)
 		if !ok {
 			q = &emptyQuality
 		}

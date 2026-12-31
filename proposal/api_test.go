@@ -101,6 +101,12 @@ func newTestAPI(t *testing.T, cacheTTL time.Duration, cacheLimit int) (http.Hand
 	oracle := httptest.NewServer(http.NotFoundHandler())
 	t.Cleanup(oracle.Close)
 
+	return newTestAPIWithQuality(t, quality.NewService(oracleapi.New(oracle.URL), time.Minute), cacheTTL, cacheLimit)
+}
+
+func newTestAPIWithQuality(t *testing.T, qualityService *quality.Service, cacheTTL time.Duration, cacheLimit int) (http.Handler, *Repository) {
+	t.Helper()
+
 	repo := NewRepository(1000, 1000, 0)
 	aggregated := aggregate.NewRepository(1000, 1000)
 	for i := range testProviders {
@@ -109,7 +115,7 @@ func newTestAPI(t *testing.T, cacheTTL time.Duration, cacheLimit int) (http.Hand
 		require.NoError(t, aggregated.StoreV3(p))
 	}
 
-	service := NewService(repo, aggregated, quality.NewService(oracleapi.New(oracle.URL), time.Minute))
+	service := NewService(repo, aggregated, qualityService)
 	api := NewAPI(service, cacheTTL, cacheLimit, cacheLimit)
 
 	gin.SetMode(gin.TestMode)
