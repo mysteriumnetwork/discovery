@@ -80,9 +80,7 @@ func main() {
 	v4 := r.Group("/api/v4")
 	v4.Use(limitMW)
 
-	internal := r.Group("/internal/v4", gin.BasicAuth(gin.Accounts{
-		"internal": cfg.InternalPass,
-	}))
+	internal := r.Group("/internal/v4", gin.BasicAuth(internalAccounts(cfg)))
 	internal.Use(limitMW)
 
 	proposalsAPI := proposal.NewAPI(
@@ -110,6 +108,19 @@ func main() {
 		log.Err(err).Send()
 		return
 	}
+}
+
+// internalAccounts returns the logins of the internal API. The "internal" login is
+// left out once INTERNAL_PASS is empty and other logins are configured.
+func internalAccounts(cfg *config.Options) gin.Accounts {
+	accounts := gin.Accounts{}
+	if cfg.InternalPass != "" || len(cfg.InternalAccounts) == 0 {
+		accounts["internal"] = cfg.InternalPass
+	}
+	for username, password := range cfg.InternalAccounts {
+		accounts[username] = password
+	}
+	return accounts
 }
 
 func connectToBroker(brokerURL string, proposalRepo *proposal.Repository, aggregatedRepo *aggregate.Repository) *listener.Listener {
