@@ -31,6 +31,8 @@ type Options struct {
 
 	DevPass      string
 	InternalPass string
+	// InternalAccounts are logins for the internal API in addition to "internal".
+	InternalAccounts map[string]string
 
 	ProposalsHardLimitPerCountry int
 	ProposalsSoftLimitPerCountry int
@@ -82,6 +84,10 @@ func ReadDiscovery() (*Options, error) {
 
 	devPass := OptionalEnv("DEV_PASS", "")
 	internalPass := OptionalEnv("INTERNAL_PASS", "")
+	internalAccounts, err := parseAccounts(OptionalEnv("INTERNAL_ACCOUNTS", ""))
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse INTERNAL_ACCOUNTS: %w", err)
+	}
 	logLevel := OptionalEnv("LOG_LEVEL", "debug")
 
 	proposalsHardLimitPerCountry, err := OptionalEnvInt("PROPOSALS_HARD_LIMIT_PER_COUNTRY", "1000")
@@ -107,6 +113,7 @@ func ReadDiscovery() (*Options, error) {
 		MaxRequestsLimit:             limit,
 		DevPass:                      devPass,
 		InternalPass:                 internalPass,
+		InternalAccounts:             internalAccounts,
 		ProposalsCacheTTL:            *proposalsCacheTTL,
 		ProposalsCacheLimit:          proposalsCacheLimit,
 		CountriesCacheLimit:          countriesCacheLimit,
